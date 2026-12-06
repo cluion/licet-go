@@ -68,7 +68,8 @@ err = c.ApplyUpdate(ctx, rel, exePath)
 
 1. 裝置啟用後呼叫 `Proof`，把一次性證明交給產品伺服器。
 2. 產品伺服器用 `Verifier.Verify` 驗證，確認後發自己的 token 給裝置。之後裝置只跟產品伺服器溝通，licet 停機不影響。
-3. 產品伺服器定期（例如每小時）用 `Verifier.Status` 檢查裝置是否被停用，停用的就作廢自己的 token。
+3. 在 licet 後台的產品頁設定「通知網址」。裝置停用或授權修改時，licet 會 POST `{"product":"…","devices":["dev_…"]}` 到這個網址；產品伺服器收到後用 `Verifier.Status` 查這些裝置，停用的就作廢自己的 token。
+4. 另外定期（例如每小時）用 `Verifier.Status` 全部同步一次，補上漏掉的通知與到期的授權。
 
 ```go
 // 裝置端
@@ -82,6 +83,7 @@ st, err := v.Status(ctx, deviceIDs) // st[id].Active，不能用時 st[id].Code 
 
 - 證明 5 分鐘內有效，只能用一次。裝置的 licet token 不會交給產品伺服器。
 - `Status` 一次最多查 `licet.MaxStatusDevices`（500）台。不屬於這個產品的裝置回傳 `not_found`。
+- 通知不帶簽章，任何人都能偽造，只能當作「該查一下了」的觸發，實際狀態一律用 `Status` 確認。回應 2xx 才算收到，失敗時 licet 在 10 秒、1 分鐘後各重試一次。
 
 ## 首次安裝
 

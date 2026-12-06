@@ -68,7 +68,8 @@ If your product has its own server, let licet verify devices instead of managing
 
 1. After activation the device calls `Proof` and sends the one-time proof to your server.
 2. Your server checks it with `Verifier.Verify` and issues its own token to the device. From then on the device only talks to your server, so licet downtime does not affect it.
-3. Your server calls `Verifier.Status` periodically (for example hourly) and revokes its own token for devices that are no longer active.
+3. Set a "notify URL" on the product page of the licet admin. When a device is revoked or a license changes, licet POSTs `{"product":"…","devices":["dev_…"]}` to it; your server checks those devices with `Verifier.Status` and revokes its own token for the ones that are no longer active.
+4. Also run `Verifier.Status` over all devices periodically (for example hourly) to catch missed notifications and expired licenses.
 
 ```go
 // On the device
@@ -82,6 +83,7 @@ st, err := v.Status(ctx, deviceIDs) // st[id].Active; st[id].Code explains why n
 
 - A proof is valid for 5 minutes and works once. The device's licet token never reaches your server.
 - `Status` accepts up to `licet.MaxStatusDevices` (500) devices per call. Devices of other products come back as `not_found`.
+- Notifications are not signed and anyone could forge one, so treat them only as a hint to check; always confirm with `Status`. Any 2xx response counts as delivered; on failure licet retries after 10 seconds and again after 1 minute.
 
 ## First install
 
