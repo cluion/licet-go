@@ -29,6 +29,38 @@ type Certificate struct {
 	UpdatesUntil     *time.Time `json:"updates_until"`
 }
 
+// Verified 是產品伺服器用裝置證明確認到的裝置與授權
+type Verified struct {
+	Device  Device      `json:"device"`
+	License LicenseInfo `json:"license"`
+}
+
+// Device 是啟用過的裝置
+type Device struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Platform  string    `json:"platform"`
+	Version   string    `json:"version"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// LicenseInfo 是裝置所屬授權的摘要
+type LicenseInfo struct {
+	ID        string     `json:"id"`
+	Customer  string     `json:"customer"`
+	Edition   string     `json:"edition"`
+	Features  []string   `json:"features"`
+	Beta      bool       `json:"beta"`
+	Seats     int        `json:"seats"` // 0 表示無上限
+	ExpiresAt *time.Time `json:"expires_at"`
+}
+
+// DeviceStatus 是裝置目前能不能使用，不能使用時 Code 是原因，例如 device_revoked、license_expired、not_found
+type DeviceStatus struct {
+	Active bool   `json:"active"`
+	Code   string `json:"code,omitempty"`
+}
+
 // Manifest 是一個元件版本的版本資訊，由 CI 以發佈金鑰簽署。
 type Manifest struct {
 	Typ         string          `json:"typ"`

@@ -58,13 +58,22 @@ type Client struct {
 
 var slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
+// parseServer 檢查授權服務網址並去掉結尾的斜線
+func parseServer(s string) (string, error) {
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return "", fmt.Errorf("licet：Server 必須是完整網址：%q", s)
+	}
+	return strings.TrimRight(s, "/"), nil
+}
+
 // New 檢查設定並建立用戶端。
 func New(cfg Config) (*Client, error) {
-	u, err := url.Parse(cfg.Server)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, fmt.Errorf("licet：Server 必須是完整網址：%q", cfg.Server)
+	server, err := parseServer(cfg.Server)
+	if err != nil {
+		return nil, err
 	}
-	cfg.Server = strings.TrimRight(cfg.Server, "/")
+	cfg.Server = server
 	if !slugRe.MatchString(cfg.Product) {
 		return nil, fmt.Errorf("licet：Product 格式錯誤：%q", cfg.Product)
 	}
@@ -112,9 +121,18 @@ func (l *License) Has(feature string) bool {
 }
 
 type state struct {
-	Token       string `json:"token"`
-	Certificate string `json:"certificate"`
+	Token       string    `json:"token"`
+	Certificate string    `json:"certificate"`
+	Seen        time.Time `json:"seen,omitzero"` // 上次看到的時間，用來發現時鐘被往回調
 }
+
+const (
+	clockSkew    = 5 * time.Minute // 容許的時鐘誤差
+	seenInterval = time.Hour       // 上次看到的時間至少隔這麼久才寫回
+	refreshAfter = 24 * time.Hour  // Check 在憑證簽發超過這麼久後連線更新
+)
+
+var errClock = &Error{Code: "clock_invalid", Message: "電腦時間不正確，請校正後再試"}
 
 func (c *Client) statePath() string {
 	return filepath.Join(c.cfg.StateDir, "licet-"+c.cfg.Product+".json")
@@ -183,6 +201,9 @@ func (c *Client) verify(envelope string) (*License, error) {
 	if l.Machine != c.machine {
 		return nil, &Error{Code: "machine_mismatch", Message: "授權憑證不屬於這台機器，請重新啟用"}
 	}
+	if l.IssuedAt.After(c.now().Add(clockSkew)) {
+		return nil, errClock
+	}
 	if !c.now().Before(l.ExpiresAt) {
 		return nil, &Error{Code: "certificate_expired", Message: "授權憑證已過期，請連上網路更新"}
 	}
@@ -198,7 +219,44 @@ func (c *Client) Current() (*License, error) {
 	if st.Certificate == "" {
 		return nil, &Error{Code: "certificate_missing", Message: "授權已失效，請連上網路更新"}
 	}
-	return c.verify(st.Certificate)
+	l, err := c.verify(st.Certificate)
+	if err != nil {
+		return nil, err
+	}
+	now := c.now()
+	if now.Before(st.Seen.Add(-clockSkew)) {
+		return nil, errClock
+	}
+	if now.Sub(st.Seen) >= seenInterval {
+		st.Seen = now
+		if err := c.saveState(st); err != nil {
+			return nil, err
+		}
+	}
+	return l, nil
+}
+
+// Check 確認授權，需要時連線更新憑證，產品在啟動時與每天呼叫一次即可
+// 憑證簽發不到 1 天時直接使用，不連線
+// 連不上授權服務時，只要現有憑證仍有效就照常回傳，憑證已失效則回傳原本的原因
+func (c *Client) Check(ctx context.Context) (*License, error) {
+	l, err := c.Current()
+	if err == nil && c.now().Sub(l.IssuedAt) < refreshAfter {
+		return l, nil
+	}
+	if errors.Is(err, ErrNotActivated) {
+		return nil, err
+	}
+	fresh, rerr := c.Refresh(ctx)
+	switch {
+	case rerr == nil:
+		return fresh, nil
+	case errors.Is(rerr, ErrUnavailable) && err == nil:
+		return l, nil
+	case errors.Is(rerr, ErrUnavailable):
+		return nil, err
+	}
+	return nil, rerr
 }
 
 // Credential 是啟用用的憑據：LicenseKey 或 EnrollCode。
@@ -243,7 +301,7 @@ func (c *Client) store(res activation) (*License, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := c.saveState(state{Token: res.Token, Certificate: res.Certificate}); err != nil {
+	if err := c.saveState(state{Token: res.Token, Certificate: res.Certificate, Seen: l.IssuedAt}); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -290,6 +348,25 @@ func (c *Client) Deactivate(ctx context.Context) error {
 		return err
 	}
 	return c.clearState()
+}
+
+// Proof 取得一次性的裝置證明，5 分鐘內有效
+// 把證明交給產品自己的伺服器，由伺服器用 Verifier.Verify 確認這台裝置
+func (c *Client) Proof(ctx context.Context) (string, error) {
+	st, err := c.loadState()
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		Proof string `json:"proof"`
+	}
+	if err := c.post(ctx, "/v1/proofs", st.Token, nil, &res); err != nil {
+		return "", err
+	}
+	if res.Proof == "" {
+		return "", errors.New("licet：回應缺少裝置證明")
+	}
+	return res.Proof, nil
 }
 
 // Login 是一個「App 綁定帳號」請求：請使用者開啟 URL（或到 VerificationURI 輸入 UserCode）並確認。
@@ -349,6 +426,19 @@ func (l *Login) Wait(ctx context.Context) (*License, error) {
 
 // post 送 JSON 請求；token 不為空時帶裝置 token。
 func (c *Client) post(ctx context.Context, path, token string, body, out any) error {
+	return postJSON(ctx, c.hc, c.cfg.Server+path, token, body, out)
+}
+
+func (c *Client) do(req *http.Request, token string, out any) error {
+	return doRequest(c.hc, req, token, out)
+}
+
+// postJSON 送 JSON 請求並解析回應，最多等 30 秒
+func postJSON(ctx context.Context, hc *http.Client, url, token string, body, out any) error {
+	return requestJSON(ctx, hc, http.MethodPost, url, token, body, out)
+}
+
+func requestJSON(ctx context.Context, hc *http.Client, method, url, token string, body, out any) error {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -359,22 +449,22 @@ func (c *Client) post(ctx context.Context, path, token string, body, out any) er
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Server+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, url, rd)
 	if err != nil {
 		return err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	return c.do(req, token, out)
+	return doRequest(hc, req, token, out)
 }
 
-func (c *Client) do(req *http.Request, token string, out any) error {
+func doRequest(hc *http.Client, req *http.Request, token string, out any) error {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := c.hc.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		if ctxErr := req.Context().Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
 			return ctxErr
